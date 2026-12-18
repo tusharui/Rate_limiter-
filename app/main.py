@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import math
 import os
 import socket
+import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from app.core.config import get_settings
 from app.core.redis import get_redis_client
+from app.gateway import Gateway, GatewayAuth, Principal
+from app.gateway.auth import require_principal
+from app.gateway.errors import AuthError, error_payload, register_exception_handlers
+from app.gateway.router import router as gateway_router
 from app.rate_limiters import RedisFixedWindowLimiter
 
 # Each process gets an identity so you can see horizontal scaling in action.
@@ -16,6 +22,7 @@ from app.rate_limiters import RedisFixedWindowLimiter
 # you'll observe different instance_ids serving requests while the Redis-backed
 # counter enforces a single global limit.
 INSTANCE_ID = os.getenv("INSTANCE_ID", socket.gethostname())
+EXEMPT_PATHS = {"/health", "/docs", "/openapi.json", "/redoc"}
 
 
 def _client_key(request: Request, x_api_key: str | None) -> str:
@@ -32,6 +39,16 @@ def _client_key(request: Request, x_api_key: str | None) -> str:
     return f"ip:{ip}"
 
 
+def _rate_limit_key(request: Request) -> str:
+    """Use the authenticated principal when available, never the raw secret."""
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None:
+        if not principal.anonymous:
+            return f"api_key:{principal.id}"
+        return _client_key(request, request.headers.get("x-api-key"))
+    return _client_key(request, request.headers.get("x-api-key"))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -46,28 +63,38 @@ async def lifespan(app: FastAPI):
         window_seconds=settings.default_window_seconds,
         prefix=settings.redis_prefix,
     )
+    # Gateway components are also process-local config/adapters; provider
+    # clients and routers are safe to share across requests.
+    app.state.auth = GatewayAuth(settings.gateway_api_keys)
+    app.state.gateway = Gateway(settings)
     try:
         # Fail loudly on bad Redis config at startup.
         redis_client.ping()
     except Exception:
         # Don't crash the app here; health endpoint will report the issue.
         pass
-    yield
     try:
-        redis_client.close()
-    except Exception:
-        pass
+        yield
+    finally:
+        await app.state.gateway.aclose()
+        try:
+            redis_client.close()
+        except Exception:
+            pass
 
 
 app = FastAPI(
-    title="Distributed Rate Limiter",
+    title="AI Gateway + Distributed Rate Limiter",
     description=(
-        "A small FastAPI service that enforces rate limits using Redis as shared "
-        "state so limits hold across horizontally scaled instances."
+        "A FastAPI AI gateway with OpenAI-compatible endpoints, Groq provider "
+        "routing, API-key authentication, and Redis-backed rate limiting that "
+        "holds across horizontally scaled instances."
     ),
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
+register_exception_handlers(app)
+app.include_router(gateway_router)
 
 
 def get_limiter(request: Request) -> RedisFixedWindowLimiter:
@@ -75,29 +102,68 @@ def get_limiter(request: Request) -> RedisFixedWindowLimiter:
 
 
 @app.middleware("http")
-async def rate_limit_middleware(request: Request, call_next):
-    # Skip health/docs so the service can be observed without consuming quota.
-    if request.url.path in {"/health", "/docs", "/openapi.json"}:
+async def gateway_lifecycle_middleware(request: Request, call_next):
+    """The full request/response lifecycle, in one place.
+
+    1. Skip observability routes so they never consume quota.
+    2. Authenticate the client and attach a Principal.
+    3. Enforce the shared Redis rate limit for that principal.
+    4. Forward to the route, which selects a provider and calls the upstream.
+    5. Stamp correlation/observability headers on every response.
+    """
+    if request.url.path in EXEMPT_PATHS:
         return await call_next(request)
 
+    request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    headers = {
+        "X-Request-Id": request_id,
+        "X-Gateway-Instance": INSTANCE_ID,
+    }
+
+    # Authentication happens before quota so a bad key never consumes quota.
+    try:
+        principal: Principal = request.app.state.auth.authenticate(
+            request.headers.get("authorization"), request.headers.get("x-api-key")
+        )
+    except AuthError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=error_payload(
+                exc.message,
+                exc.error_type,
+                exc.code,
+                request_id=request_id,
+            ),
+            headers={**headers, "WWW-Authenticate": "Bearer"},
+        )
+    request.state.principal = principal
+    headers["X-Gateway-Principal"] = principal.label
+
     limiter: RedisFixedWindowLimiter = request.app.state.limiter
-    key = _client_key(request, request.headers.get("x-api-key"))
+    key = _rate_limit_key(request)
     result = limiter.allow(key)
 
     # Standard rate-limit headers help clients back off gracefully.
-    headers = {
+    retry_after = int(math.ceil(result.retry_after))
+    rate_headers = {
         "X-RateLimit-Limit": str(result.limit),
         "X-RateLimit-Remaining": str(result.remaining),
-        "X-RateLimit-Reset-After": str(int(math_ceil(result.retry_after))),
-        "X-App-Instance": INSTANCE_ID,
+        "X-RateLimit-Reset-After": str(retry_after),
     }
+    headers.update(rate_headers)
 
     if not result.allowed:
-        headers["Retry-After"] = str(int(math_ceil(result.retry_after)))
+        headers["Retry-After"] = str(retry_after)
         return JSONResponse(
             status_code=429,
             content={
-                "detail": "Rate limit exceeded. Try again later.",
+                **error_payload(
+                    "Rate limit exceeded. Try again later.",
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    request_id=request_id,
+                ),
                 "limit": result.limit,
                 "retry_after_seconds": result.retry_after,
                 "key": key,
@@ -112,16 +178,6 @@ async def rate_limit_middleware(request: Request, call_next):
     return response
 
 
-def math_ceil(value: float) -> int:
-    # Tiny local helper to avoid importing math in the middleware body above in a
-    # confusing way and to keep Retry-After as a whole number of seconds.
-    if value <= 0:
-        return 0
-    import math
-
-    return int(math.ceil(value))
-
-
 @app.get("/health")
 def health(request: Request):
     redis_ok = True
@@ -131,19 +187,30 @@ def health(request: Request):
     except Exception as exc:
         redis_ok = False
         redis_error = str(exc)
+    gateway: Gateway = request.app.state.gateway
+    auth: GatewayAuth = request.app.state.auth
     return {
         "status": "ok" if redis_ok else "degraded",
         "instance": INSTANCE_ID,
         "redis": {"ok": redis_ok, "error": redis_error},
+        "gateway": {
+            "providers": sorted(gateway.providers),
+            "routes": sorted(gateway.router.routes),
+            "auth_required": bool(auth._known),
+        },
     }
 
 
 @app.get("/")
 def root():
     return {
-        "message": "Distributed rate limiter is running.",
+        "message": "AI gateway is running.",
         "instance": INSTANCE_ID,
-        "how": "Send requests to /api/resource. Limits are enforced via Redis so they are shared across instances.",
+        "endpoints": ["/v1/models", "/v1/chat/completions"],
+        "how": (
+            "Send OpenAI-compatible requests to /v1/chat/completions. Groq is the "
+            "default upstream provider; Redis enforces limits across instances."
+        ),
     }
 
 
@@ -154,7 +221,7 @@ def protected_resource(request: Request, x_api_key: str | None = Header(default=
     The actual limiting happens in middleware; this handler just returns a payload
     so you can see which instance served the request.
     """
-    key = _client_key(request, x_api_key)
+    key = _rate_limit_key(request)
     limiter: RedisFixedWindowLimiter = request.app.state.limiter
     state = limiter.peek(key)
     return {

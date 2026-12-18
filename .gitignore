@@ -49,3 +49,4 @@ logs/
 docker-data/
 pgdata/
 redis-data/
+.env
