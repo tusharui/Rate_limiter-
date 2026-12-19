@@ -38,7 +38,11 @@ def test_distributed_fixed_window_allows_up_to_limit(redis_client):
     r, prefix = redis_client
     limiter = RedisFixedWindowLimiter(r, limit=3, window_seconds=60, prefix=prefix)
 
-    assert limiter.allow("user:1").allowed is True
+    first = limiter.allow("user:1")
+    assert first.allowed is True
+    # The window TTL is reported even on accepted requests; retry_after is not.
+    assert 0 < first.reset_after <= 60
+    assert first.retry_after == 0
     assert limiter.allow("user:1").allowed is True
     third = limiter.allow("user:1")
     assert third.allowed is True

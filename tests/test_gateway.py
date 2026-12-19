@@ -97,6 +97,15 @@ def test_x_api_key_also_works(client):
     assert response.status_code == 200
 
 
+def test_reset_header_reports_window_on_allowed_request(client):
+    """X-RateLimit-Reset-After must not be 0 just because the request was allowed."""
+    response = client.get("/v1/models", headers=AUTH)
+    assert response.status_code == 200
+    assert "Retry-After" not in response.headers
+    reset_after = int(response.headers["X-RateLimit-Reset-After"])
+    assert 1 <= reset_after <= 60
+
+
 def test_models_lists_public_aliases_and_upstreams(client):
     response = client.get("/v1/models", headers=AUTH)
     assert response.status_code == 200

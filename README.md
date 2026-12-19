@@ -100,7 +100,9 @@ Every request passes through `gateway_lifecycle_middleware`:
 
 Response headers: `X-Request-Id`, `X-Gateway-Instance`, `X-Gateway-Principal`,
 `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset-After`, and on
-completions `X-Gateway-Provider` / `X-Gateway-Model`.
+completions `X-Gateway-Provider` / `X-Gateway-Model`. `X-RateLimit-Reset-After`
+reports when the current window refreshes on **every** response, including allowed
+ones; `Retry-After` appears only on a `429`.
 
 Errors follow the OpenAI convention:
 

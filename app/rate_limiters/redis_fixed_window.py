@@ -31,7 +31,7 @@ class RedisLike(Protocol):
 # ARGV[1] = limit
 # ARGV[2] = window size in ms (also used as TTL on first hit)
 # ARGV[3] = cost
-# returns: {allowed (0/1), remaining, retry_after_ms, current_count}
+# returns: {allowed (0/1), remaining, window_ttl_ms, current_count}
 _FIXED_WINDOW_LUA = r"""
 local key = KEYS[1]
 local limit = tonumber(ARGV[1])
@@ -118,7 +118,7 @@ class RedisFixedWindowLimiter:
 
         redis_key = self._key(key)
         # EVAL runs the Lua script atomically on the Redis server.
-        allowed, remaining, retry_after_ms, _count = self.redis.eval(
+        allowed, remaining, ttl_ms, _count = self.redis.eval(
             _FIXED_WINDOW_LUA,
             1,
             redis_key,
@@ -129,8 +129,11 @@ class RedisFixedWindowLimiter:
 
         is_allowed = bool(int(allowed))
         remaining = max(0, int(remaining))
-        retry_after = 0.0 if is_allowed else max(0.0, int(retry_after_ms) / 1000.0)
-        return RateLimitResult(is_allowed, self.limit, remaining, retry_after)
+        reset_after = max(0.0, int(ttl_ms) / 1000.0)
+        # retry_after stays 0 for accepted requests (nothing to wait for), but the
+        # window TTL is always reported so clients know when quota refreshes.
+        retry_after = 0.0 if is_allowed else reset_after
+        return RateLimitResult(is_allowed, self.limit, remaining, retry_after, reset_after)
 
     def peek(self, key: str = "default") -> RateLimitResult:
         """Read the current state without consuming quota.
@@ -145,7 +148,9 @@ class RedisFixedWindowLimiter:
         ttl = self.redis.ttl(redis_key)
         # ttl: -2 missing, -1 no expiry
         reset_in = float(ttl) if ttl and ttl > 0 else 0.0
-        return RateLimitResult(count < self.limit, self.limit, remaining, reset_in)
+        return RateLimitResult(
+            count < self.limit, self.limit, remaining, 0.0, reset_in
+        )
 
     def reset(self, key: str = "default") -> None:
         # Best-effort helper for tests/admin. Delete the current window key.

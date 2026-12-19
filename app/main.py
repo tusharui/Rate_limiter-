@@ -145,11 +145,14 @@ async def gateway_lifecycle_middleware(request: Request, call_next):
     result = limiter.allow(key)
 
     # Standard rate-limit headers help clients back off gracefully.
+    # Retry-After is only meaningful when blocked; Reset-After reports when the
+    # window refreshes and must be correct on accepted requests as well.
     retry_after = int(math.ceil(result.retry_after))
+    reset_after = int(math.ceil(result.reset_after))
     rate_headers = {
         "X-RateLimit-Limit": str(result.limit),
         "X-RateLimit-Remaining": str(result.remaining),
-        "X-RateLimit-Reset-After": str(retry_after),
+        "X-RateLimit-Reset-After": str(reset_after),
     }
     headers.update(rate_headers)
 
@@ -230,7 +233,7 @@ def protected_resource(request: Request, x_api_key: str | None = Header(default=
         "key": key,
         "limit": state.limit,
         "remaining": state.remaining,
-        "window_resets_in_seconds": state.retry_after,
+        "window_resets_in_seconds": state.reset_after,
     }
 
 
@@ -243,7 +246,7 @@ def inspect_limit(key: str, limiter: RedisFixedWindowLimiter = Depends(get_limit
         "allowed": state.allowed,
         "limit": state.limit,
         "remaining": state.remaining,
-        "window_resets_in_seconds": state.retry_after,
+        "window_resets_in_seconds": state.reset_after,
         "instance": INSTANCE_ID,
     }
 
